@@ -3,6 +3,7 @@ import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { AppModule } from './app.module';
+import { rateLimit } from './common/rate-limit';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -26,10 +27,13 @@ async function bootstrap() {
     ) => {
       callback(null, !!origin && corsOrigins.includes(origin));
     },
+
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Authorization', 'Content-Type'],
     optionsSuccessStatus: 204,
   });
+
+  app.use(rateLimit(app.get(ConfigService).getOrThrow<string>('JWT_SECRET')));
 
   app.setGlobalPrefix('api');
 
