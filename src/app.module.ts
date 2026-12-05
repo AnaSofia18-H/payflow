@@ -7,6 +7,7 @@ import { UsuariosModule } from './usuarios/usuarios.module';
 import { CuentasModule } from './cuentas/cuentas.module';
 import { TransaccionesModule } from './transacciones/transacciones.module';
 import { NotificacionesModule } from './notificaciones/notificaciones.module';
+import { CorreoModule } from './correo/correo.module';
 import { AuthModule } from './auth/auth.module';
 
 @Module({
@@ -23,6 +24,7 @@ import { AuthModule } from './auth/auth.module';
     CuentasModule,
     TransaccionesModule,
     NotificacionesModule,
+    CorreoModule,
   ],
 })
 export class AppModule {}
