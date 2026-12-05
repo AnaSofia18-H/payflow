@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -20,6 +21,7 @@ import type { UsuarioToken } from '../auth/interfaces/usuario-token.interface';
 import { DepositoDto } from './dto/deposito.dto';
 import { RetiroDto } from './dto/retiro.dto';
 import { TransferenciaDto } from './dto/transferencia.dto';
+import { movimientos, type Movimiento } from './movimiento-evento';
 
 const aCentavos = (valor: number) => Math.round(valor * 100);
 const aPesos = (centavos: number) => centavos / 100;
@@ -38,7 +40,7 @@ export class TransaccionesService {
   async depositar(dto: DepositoDto) {
     const tipo = await this.tiposService.findByNombre(TIPO_DEPOSITO);
 
-    return this.dataSource.transaction(async (manager) => {
+    return this.confirmar(async (manager) => {
       const cuenta = await this.bloquearCuentaPorId(manager, dto.cuentaId);
 
       cuenta.saldo = aPesos(aCentavos(cuenta.saldo) + aCentavos(dto.monto));
@@ -65,7 +67,7 @@ export class TransaccionesService {
   async retirar(usuario: UsuarioToken, dto: RetiroDto) {
     const tipo = await this.tiposService.findByNombre(TIPO_RETIRO);
 
-    return this.dataSource.transaction(async (manager) => {
+    return this.confirmar(async (manager) => {
       const cuenta = await this.bloquearCuentaDeUsuario(manager, usuario.id);
 
       if (aCentavos(cuenta.saldo) < aCentavos(dto.monto)) {
@@ -98,7 +100,7 @@ export class TransaccionesService {
   async transferir(usuario: UsuarioToken, dto: TransferenciaDto) {
     const tipo = await this.tiposService.findByNombre(TIPO_TRANSFERENCIA);
 
-    return this.dataSource.transaction(async (manager) => {
+    return this.confirmar(async (manager) => {
       const cuentaUsuario = await manager.findOne(Cuenta, {
         where: { usuario: { id: usuario.id } },
       });
@@ -142,8 +144,6 @@ export class TransaccionesService {
       destino.saldo = aPesos(aCentavos(destino.saldo) + aCentavos(dto.monto));
 
       await this.guardarSaldo(manager, origen);
-
-    
       await this.guardarSaldo(manager, destino);
 
       const transaccion = await manager.save(
@@ -196,7 +196,7 @@ export class TransaccionesService {
       throw new NotFoundException(`El usuario ${usuarioId} no tiene cuenta`);
     }
 
-    return this.transaccionRepository.find({
+    const historial = await this.transaccionRepository.find({
       where: [
         { cuentaOrigen: { id: cuenta.id } },
         { cuentaDestino: { id: cuenta.id } },
@@ -204,6 +204,80 @@ export class TransaccionesService {
       relations: { cuentaOrigen: true, cuentaDestino: true },
       order: { fecha: 'DESC', id: 'DESC' },
     });
+
+    return historial.map((t) => ({
+      id: t.id,
+      tipo: t.tipo,
+      monto: t.monto,
+      fecha: t.fecha,
+      cuentaOrigen: { id: t.cuentaOrigen.id },
+      cuentaDestino: t.cuentaDestino ? { id: t.cuentaDestino.id } : null,
+      sentido:
+        t.tipo.nombre === TIPO_DEPOSITO ||
+        t.cuentaDestino?.id === cuenta.id
+          ? 'ENTRADA'
+          : 'SALIDA',
+    }));
+  }
+
+  private async confirmar<T extends { transaccionId: number }>(
+    operacion: (manager: EntityManager) => Promise<T>,
+  ): Promise<T> {
+    const { respuesta, evento } = await this.dataSource.transaction(
+      async (manager) => {
+        const respuesta = await operacion(manager);
+        const transaccion = await manager.findOneOrFail(Transaccion, {
+          where: { id: respuesta.transaccionId },
+          relations: {
+            tipo: true,
+            cuentaOrigen: { usuario: true },
+            cuentaDestino: { usuario: true },
+          },
+        });
+
+        const titular = (
+          cuenta: Cuenta,
+          sentido: 'ENTRADA' | 'SALIDA',
+        ) => ({
+          id: cuenta.usuario.id,
+          nombre: cuenta.usuario.nombre,
+          email: cuenta.usuario.email,
+          cuentaId: cuenta.id,
+          sentido,
+        });
+
+        const evento: Movimiento = {
+          id: transaccion.id,
+          tipo: transaccion.tipo.nombre,
+          monto: transaccion.monto,
+          fecha: transaccion.fecha.toISOString(),
+          titulares: [
+            titular(
+              transaccion.cuentaOrigen,
+              transaccion.tipo.nombre === TIPO_DEPOSITO
+                ? 'ENTRADA'
+                : 'SALIDA',
+            ),
+          ],
+        };
+
+        if (transaccion.cuentaDestino) {
+          evento.titulares.push(
+            titular(transaccion.cuentaDestino, 'ENTRADA'),
+          );
+        }
+
+        return { respuesta, evento };
+      },
+    );
+
+    try {
+      movimientos.emit('confirmado', evento);
+    } catch {
+      new Logger('Movimientos').error(`Aviso fallido: ${evento.id}`);
+    }
+
+    return respuesta;
   }
 
   private async guardarSaldo(manager: EntityManager, cuenta: Cuenta) {
